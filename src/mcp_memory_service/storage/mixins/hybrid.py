@@ -18,9 +18,36 @@ def _sanitize_log_value(value: object) -> str:
 class HybridMixin:
     """Mixin providing hybrid BM25 + vector search."""
 
-    def _normalize_bm25_score(self, bm25_rank: float) -> float:
-        """Convert BM25's negative ranking to 0-1 scale."""
-        return max(0.0, min(1.0, 1.0 + bm25_rank / 10.0))
+    def _normalize_bm25_results(self, bm25_results) -> dict:
+        """Map BM25 ranks to a 0-1 keyword similarity score (higher = better).
+
+        SQLite FTS5 ``bm25()`` returns a negative value per match where a
+        *more-negative* rank means a *better* match (this is why FTS5 callers
+        ``ORDER BY rank ASC``). An absolute-rank scaling depends on corpus size,
+        so we min-max normalize *within the returned result set* instead: the
+        strongest match gets ``1.0``, the weakest returned match gets ``0.0``,
+        and a single/tied result gets ``1.0``. This keeps the keyword signal
+        directionally correct (better match -> higher keyword score) regardless
+        of corpus size, and is combined with vector similarity (also 0-1,
+        higher-is-better) in the weighted fusion.
+        """
+        if not bm25_results:
+            return {}
+
+        ranks = [rank for _, rank in bm25_results]
+        best_rank = min(ranks)   # most negative = strongest match
+        worst_rank = max(ranks)   # least negative = weakest match
+        span = worst_rank - best_rank
+
+        if span <= 0:
+            # All returned matches are tied (e.g. a single result): treat every
+            # matched document as a full keyword match.
+            return {content_hash: 1.0 for content_hash, _ in bm25_results}
+
+        return {
+            content_hash: (worst_rank - rank) / span
+            for content_hash, rank in bm25_results
+        }
 
     async def _search_bm25(
         self,
@@ -169,9 +196,7 @@ class HybridMixin:
             if MCP_HYBRID_FUSION_METHOD == 'rrf':
                 return await self._fuse_rrf(bm25_results, vector_results, n_results)
 
-            bm25_scores = {}
-            for content_hash, bm25_rank in bm25_results:
-                bm25_scores[content_hash] = self._normalize_bm25_score(bm25_rank)
+            bm25_scores = self._normalize_bm25_results(bm25_results)
 
             semantic_scores = {}
             vector_memories = {}

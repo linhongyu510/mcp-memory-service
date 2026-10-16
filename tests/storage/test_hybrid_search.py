@@ -61,24 +61,33 @@ async def sqlite_storage():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_normalize_bm25_score(sqlite_storage):
-    """Test BM25 score normalization formula."""
+async def test_normalize_bm25_results(sqlite_storage):
+    """Test BM25 rank normalization within the returned result set.
+
+    SQLite FTS5 ``bm25()`` returns negative ranks where a more-negative rank
+    means a better match. The normalized keyword score must therefore be
+    higher for a better (more-negative) match, and must not depend on the
+    absolute rank magnitude (corpus size).
+    """
     storage = sqlite_storage
 
-    # Perfect match (rank = 0)
-    assert storage._normalize_bm25_score(0.0) == 1.0
+    # Three matches: a strongest (-10), a moderate (-5), a weakest (-1).
+    scores = storage._normalize_bm25_results([("a", -10.0), ("b", -5.0), ("c", -1.0)])
+    assert scores["a"] == 1.0  # strongest match -> top keyword score
+    assert scores["c"] == 0.0   # weakest returned match -> bottom keyword score
+    assert abs(scores["b"] - 4.0 / 9.0) < 1e-9
+    # Direction: better match outscores weaker match.
+    assert scores["a"] > scores["b"] > scores["c"]
 
-    # Moderate match (rank = -5)
-    assert storage._normalize_bm25_score(-5.0) == 0.5
+    # A single match (common in small corpora) counts as a full keyword hit.
+    assert storage._normalize_bm25_results([("x", -3.0)]) == {"x": 1.0}
 
-    # Poor match (rank = -10)
-    assert storage._normalize_bm25_score(-10.0) == 0.0
+    # All tied ranks -> every match is a full keyword hit.
+    tied = storage._normalize_bm25_results([("x", -3.0), ("y", -3.0)])
+    assert tied == {"x": 1.0, "y": 1.0}
 
-    # Very poor match (rank = -15, clamped to 0)
-    assert storage._normalize_bm25_score(-15.0) == 0.0
-
-    # Edge case: positive rank (shouldn't happen, but clamp to 1.0)
-    assert storage._normalize_bm25_score(5.0) == 1.0
+    # No BM25 matches -> empty map (weighted fusion leaves keyword at 0).
+    assert storage._normalize_bm25_results([]) == {}
 
 
 @pytest.mark.unit
